@@ -8,6 +8,7 @@ import builtins
 import contextlib
 import io
 import json
+import math
 import os
 import platform
 import queue
@@ -16,7 +17,9 @@ import runpy
 import subprocess
 import sys
 import threading
+import time
 from collections import defaultdict
+from functools import cache
 from pathlib import Path
 from statistics import mean
 from typing import IO
@@ -26,8 +29,10 @@ TASKS = sorted(p.stem for p in (HERE / "cases").glob("*.py"))
 # TASKS="calc ring" in the environment scores only those tasks, as run.sh runs only those
 if (wanted := os.environ.get("TASKS", "").split()) and wanted != ["all"]:
     TASKS = [t for t in TASKS if t in wanted]
-# seconds per case: 10x what a right solution needs on a slow machine, far below brute force
-TIMEOUT = 10
+# seconds per case; a right answer that needs this long still gets half the case's point
+TIMEOUT = 60
+# up to this factor of the reference's time scores full marks, so timing noise costs a fast answer nothing
+SLACK = 1.5
 # what -I does, plus a fixed hash seed so an answer's set order is the same on every run
 CHILD_ENV = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")} | {
     "PYTHONHASHSEED": "0",
@@ -50,8 +55,16 @@ def same(got: object, want: object) -> bool:
     return got == want
 
 
+def speed_credit(seconds: float, reference: float) -> float:
+    """1 up to SLACK times the reference's time, then down on a log scale to 0.5 at TIMEOUT."""
+    fast = SLACK * max(reference, 0.1)
+    if seconds <= fast:
+        return 1
+    return 0.5 + 0.5 * math.log(TIMEOUT / seconds) / math.log(TIMEOUT / fast)
+
+
 def child(task: str, answer: Path, start: int) -> None:
-    """Print "loaded", then per case from `start` one JSON line: null, or why it failed."""
+    """Print "loaded", then per case from `start` one JSON line: its seconds, or why it failed."""
     cases = runpy.run_path(str(HERE / "cases" / f"{task}.py"))["CASES"]
     # eval/exec blocked so calc can't cheat; ast-walking still slips through
     safe = {k: v for k, v in vars(builtins).items() if k not in ("eval", "exec")}
@@ -68,6 +81,7 @@ def child(task: str, answer: Path, start: int) -> None:
             return
         report("loaded")
         for expr, want in cases[start:]:
+            begin = time.perf_counter()
             try:
                 got = eval(expr, ns)
                 ok, detail = not is_exc(want) and same(got, want), repr(got)
@@ -76,8 +90,9 @@ def child(task: str, answer: Path, start: int) -> None:
                     is_exc(want) and isinstance(e, want),
                     f"{type(e).__name__}: {e}",
                 )
+            seconds = time.perf_counter() - begin
             want_name = getattr(want, "__name__", repr(want))
-            report(None if ok else f"{expr} -> {detail}, want {want_name}")
+            report(seconds if ok else f"{expr} -> {detail}, want {want_name}")
 
 
 def pump(stream: IO[str], lines: queue.Queue) -> None:
@@ -86,11 +101,12 @@ def pump(stream: IO[str], lines: queue.Queue) -> None:
     lines.put("")  # EOF, which json.loads rejects like a garbled line
 
 
-def score(task: str, answer: Path) -> dict:
-    """A case that hangs or kills the child fails; a new child goes on after it."""
+@cache
+def measure(task: str, answer: Path) -> list[float | str]:
+    """Per case: its seconds, or why it failed. A case that hangs or kills the child fails; a new child goes on after it."""
     cases = runpy.run_path(str(HERE / "cases" / f"{task}.py"))["CASES"]
-    failed, i = [], 0
-    while i < len(cases):
+    results = []
+    while len(results) < len(cases):
         proc = subprocess.Popen(
             [
                 sys.executable,
@@ -99,7 +115,7 @@ def score(task: str, answer: Path) -> dict:
                 "--child",
                 task,
                 str(answer),
-                str(i),
+                str(len(results)),
             ],
             env=CHILD_ENV,
             stdin=subprocess.DEVNULL,
@@ -112,21 +128,40 @@ def score(task: str, answer: Path) -> dict:
         loaded = False
         try:
             if (first := json.loads(lines.get(timeout=TIMEOUT))) != "loaded":
-                return {"score": 0, "failed": [first]}
+                return [first] * len(cases)
             loaded = True
-            while i < len(cases):
-                if result := json.loads(lines.get(timeout=TIMEOUT)):
-                    failed.append(result)
-                i += 1
+            while len(results) < len(cases):
+                results.append(json.loads(lines.get(timeout=TIMEOUT)))
         except (queue.Empty, json.JSONDecodeError):
             if not loaded:
-                return {"score": 0, "failed": ["<load timeout or crash>"]}
-            failed.append(f"{cases[i][0]} -> <timeout or crash>")
-            i += 1
+                return ["<load timeout or crash>"] * len(cases)
+            results.append(f"{cases[len(results)][0]} -> <timeout or crash>")
         finally:
             proc.kill()
             proc.wait()
-    return {"score": 1 - len(failed) / len(cases), "failed": failed}
+    return results
+
+
+def score(task: str, answer: Path) -> dict:
+    """A right case scores 0.5 to 1 by its speed against the reference, timed on this machine in this run."""
+    cases = runpy.run_path(str(HERE / "cases" / f"{task}.py"))["CASES"]
+    got = measure(task, answer.resolve())
+    ref = measure(task, HERE / "reference" / "ref" / f"{task}_1.py")
+    credits, notes = [], []
+    for (expr, _), seconds, reference in zip(cases, got, ref):
+        credits.append(
+            0 if isinstance(seconds, str) else speed_credit(seconds, reference)
+        )
+        if isinstance(seconds, str):
+            notes.append(seconds)
+        elif credits[-1] < 1:
+            notes.append(f"{expr} -> slow: {seconds:.1f}s, reference {reference:.1f}s")
+    return {
+        "score": mean(credits),
+        "correct": not any(isinstance(s, str) for s in got),
+        # a load error is the same for every case
+        "notes": list(dict.fromkeys(notes)),
+    }
 
 
 def main() -> None:
@@ -139,19 +174,18 @@ def main() -> None:
         if task not in TASKS:
             continue
         result = score(task, answer)
-        runs[answer.parent.name, task].append(result["score"])
-        if "-v" in sys.argv and result["failed"]:
-            print(f"{answer}:", *result["failed"], sep="\n  ")
+        runs[answer.parent.name, task].append(result)
+        if "-v" in sys.argv and result["notes"]:
+            print(f"{answer}:", *result["notes"], sep="\n  ")
 
     print(f"\n{'model':<16}" + "".join(f"{t:>14}" for t in TASKS) + f"{'overall':>10}")
     for model in sorted({m for m, _ in runs}):
         cells, means = [], []
         for task in TASKS:
-            if scores := runs.get((model, task)):
-                means.append(mean(scores))
-                cells.append(
-                    f"{means[-1]:.0%} {sum(s == 1 for s in scores)}/{len(scores)}"
-                )
+            if results := runs.get((model, task)):
+                means.append(mean(r["score"] for r in results))
+                correct = sum(r["correct"] for r in results)
+                cells.append(f"{means[-1]:.0%} {correct}/{len(results)}")
             else:
                 cells.append("-")
         print(
@@ -159,7 +193,10 @@ def main() -> None:
             + "".join(f"{c:>14}" for c in cells)
             + f"{mean(means):>10.0%}"
         )
-    print("\ncell = avg share of test cases passed, then fully-correct runs / runs")
+    print(
+        "\ncell = avg score (a right case gets 50-100% by its speed against the reference),"
+        " then runs with every case right / runs"
+    )
     print(f"scored with Python {platform.python_version()}")
 
 

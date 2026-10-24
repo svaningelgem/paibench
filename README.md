@@ -37,7 +37,8 @@ through examples, and the hidden cases check whether the model found the actual 
 
 `reveal` to `records` are contest problems, retold with new stories and adapted from AtCoder Grand Contest
 problems. Their small cases are checked against brute force, so a correct but slow solution still gets those.
-The large cases need the intended algorithm, and a slow one fails them by a wide margin.
+The large cases need the intended algorithm: a slower one gets at most about half their points, and none if it
+needs more than 60 s per case.
 
 ## Usage
 
@@ -52,7 +53,8 @@ model                   bugfix          calc      duration        semver   overa
 model-a               100% 5/5       94% 2/5      100% 5/5       85% 1/5       95%
 ```
 
-A cell like `94% 2/5` means 94% of cases passed on average, and 2 of the 5 runs were fully correct.
+A cell like `94% 2/5` means an average score of 94%, and 2 of the 5 runs got every case right. A right case
+scores 50% to 100%, depending on its speed; see [Scoring](#scoring).
 
 `answers/` is git-ignored, so your results stay local.
 
@@ -103,17 +105,24 @@ python3 score.py answers             # TASKS limits the table to those tasks her
 - If you switch an agent's tools off, replace its system prompt with a plain one as well. A prompt that
   promises tools can make the model write out fake tool calls instead of the code.
 
-## Self-check
-
-`python3 score.py reference` must show 100% everywhere.
+## Scoring
 
 Answers run as plain Python on your machine, each in its own process with `eval`/`exec` disabled. Only
-score replies you are willing to execute. Each case gets 10 s; a case that hangs or crashes fails on its own,
-and the remaining cases still run.
+score replies you are willing to execute. Each case gets 60 s; a case that hangs or crashes fails on its own,
+and the remaining cases still run. A slow answer therefore takes a while to score: every case it can't finish
+costs the full 60 s.
 
-Scoring is deterministic: the same answers give the same numbers on every run and every machine. The hash
-seed is fixed. The large cases are sized so that a right solution needs at most a second or two (the
-reference, in plain Python) and brute force would need far longer than 10 s, so a faster or slower machine
-doesn't change the result. Scoring needs Python 3.10 or newer. The last line of the output names the Python
-version, because an answer may use a standard-library feature that older versions lack; compare results
-scored with the same version.
+A wrong case scores 0. A right case scores by its speed against the reference solution, which is timed on the
+same machine in the same run. Up to 1.5 times the reference's time it scores 100%, then it drops on a log scale
+to 50% at 60 s, so every doubling of the time costs the same. With a reference at 1 s, an answer that takes 3 s
+scores 91%, 10 s 74% and 30 s 59%.
+
+Which cases an answer gets right is deterministic: the hash seed is fixed, and the same answers pass the same
+cases on every run and every machine. The speed part is not, because timings vary. An answer that keeps up
+with the reference always scores the same, but a slower one can shift slightly between runs, and an answer
+right at 60 s can drop from half a point to nothing. Score on an otherwise idle machine, one scorer at a time.
+
+Scoring needs Python 3.10 or newer. The last line of the output names the Python version, because an answer
+may use a standard-library feature that older versions lack; compare results scored with the same version.
+
+`python3 score.py reference` must show 100% everywhere.
